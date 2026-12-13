@@ -1,0 +1,456 @@
+import os
+import re
+import uuid
+import httpx
+
+from fastapi import FastAPI, HTTPException, Header
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+APP_NAME = "ATEO BOT STORE CENTRAL API"
+APP_VERSION = "1.1.0"
+
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_ANON_KEY = os.getenv("SUPABASE_ANON_KEY", "").strip()
+SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+
+app = FastAPI(title=APP_NAME, version=APP_VERSION, redoc_url=None)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PATCH", "DELETE"],
+    allow_headers=["Authorization", "Content-Type"],
+)
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=64)
+    password: str = Field(min_length=1, max_length=256)
+
+
+class AdminCreateUserRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=64)
+    password: str = Field(min_length=8, max_length=256)
+    initial_credits: int = Field(default=0, ge=0, le=1000000000)
+
+
+class AdminAddCreditsRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=64)
+    amount: int = Field(gt=0, le=1000000000)
+    reason: str = Field(min_length=2, max_length=200)
+
+
+def require_config():
+    if not SUPABASE_URL or not SUPABASE_ANON_KEY or not SUPABASE_SERVICE_ROLE_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="Central authentication is not configured"
+        )
+
+
+async def sb_request(method, path, *, admin=False, token=None, params=None, body=None):
+    require_config()
+
+    key = SUPABASE_SERVICE_ROLE_KEY if admin else SUPABASE_ANON_KEY
+
+    headers = {
+        "apikey": key,
+        "Content-Type": "application/json",
+    }
+
+    if admin:
+        headers["Authorization"] = f"Bearer {SUPABASE_SERVICE_ROLE_KEY}"
+    elif token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            response = await client.request(
+                method,
+                f"{SUPABASE_URL}{path}",
+                headers=headers,
+                params=params,
+                json=body,
+            )
+    except httpx.RequestError:
+        raise HTTPException(status_code=502, detail="Supabase connection failed")
+
+    if response.status_code >= 400:
+        return None, response.status_code
+
+    if response.status_code == 204 or not response.content:
+        return {}, response.status_code
+
+    try:
+        return response.json(), response.status_code
+    except ValueError:
+        raise HTTPException(status_code=502, detail="Invalid Supabase response")
+
+
+async def get_profile_by_username(username):
+    data, status = await sb_request(
+        "GET",
+        "/rest/v1/profiles",
+        admin=True,
+        params={
+            "username": f"eq.{username}",
+            "select": "id,username,role,status",
+            "limit": "1",
+        },
+    )
+
+    if status >= 400:
+        raise HTTPException(status_code=502, detail="Supabase profile lookup failed")
+
+    if not isinstance(data, list):
+        raise HTTPException(status_code=502, detail="Invalid Supabase profile response")
+
+    if not data:
+        return None
+
+    return data[0]
+
+
+async def get_profile_by_id(user_id):
+    data, status = await sb_request(
+        "GET",
+        "/rest/v1/profiles",
+        admin=True,
+        params={
+            "id": f"eq.{user_id}",
+            "select": "id,username,role,status",
+            "limit": "1",
+        },
+    )
+
+    if status >= 400:
+        raise HTTPException(status_code=502, detail="Supabase profile lookup failed")
+
+    if not isinstance(data, list):
+        raise HTTPException(status_code=502, detail="Invalid Supabase profile response")
+
+    if not data:
+        return None
+
+    return data[0]
+
+
+async def get_auth_email(user_id):
+    data, status = await sb_request(
+        "GET",
+        f"/auth/v1/admin/users/{user_id}",
+        admin=True,
+    )
+
+    if status >= 400:
+        raise HTTPException(status_code=502, detail="Supabase Auth lookup failed")
+
+    if not isinstance(data, dict) or not data.get("email"):
+        raise HTTPException(status_code=502, detail="Supabase Auth user has no email")
+
+    return data["email"]
+
+
+async def get_balance(user_id):
+    data, status = await sb_request(
+        "GET",
+        "/rest/v1/credit_wallets",
+        admin=True,
+        params={
+            "user_id": f"eq.{user_id}",
+            "select": "balance",
+            "limit": "1",
+        },
+    )
+
+    if status >= 400:
+        raise HTTPException(status_code=502, detail="Supabase wallet lookup failed")
+
+    if not isinstance(data, list):
+        raise HTTPException(status_code=502, detail="Invalid Supabase wallet response")
+
+    if not data:
+        raise HTTPException(status_code=500, detail="User wallet does not exist")
+
+    try:
+        return int(data[0]["balance"])
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(status_code=502, detail="Invalid wallet balance")
+
+
+async def authenticate_bearer(authorization):
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Authentication required")
+
+    token = authorization[7:].strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="Invalid session")
+
+    data, status = await sb_request(
+        "GET",
+        "/auth/v1/user",
+        token=token,
+    )
+
+    if status >= 400 or not isinstance(data, dict) or not data.get("id"):
+        raise HTTPException(status_code=401, detail="Invalid or expired session")
+
+    profile = await get_profile_by_id(data["id"])
+
+    if not profile:
+        raise HTTPException(status_code=403, detail="Account profile not found")
+
+    if profile.get("status") != "active":
+        raise HTTPException(status_code=403, detail="Account suspended")
+
+    return token, data, profile
+
+
+async def require_admin(authorization):
+    token, auth_user, profile = await authenticate_bearer(authorization)
+
+    if profile.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Administrator access required")
+
+    return token, auth_user, profile
+
+
+def normalize_username(value):
+    username = value.strip().lower()
+
+    if not re.fullmatch(r"[a-z0-9_.-]{3,64}", username):
+        raise HTTPException(status_code=400, detail="Invalid username")
+
+    return username
+
+
+async def admin_add_credits_rpc(user_id, amount, reason, actor_id):
+    data, status = await sb_request(
+        "POST",
+        "/rest/v1/rpc/admin_add_credits",
+        admin=True,
+        body={
+            "p_user_id": user_id,
+            "p_amount": amount,
+            "p_reason": reason,
+            "p_actor_id": actor_id,
+        },
+    )
+
+    if status >= 400:
+        raise HTTPException(
+            status_code=409 if status < 500 else 502,
+            detail="Credit operation failed"
+        )
+
+    try:
+        return int(data)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=502, detail="Invalid credit operation response")
+
+
+async def delete_auth_user_safely(user_id):
+    try:
+        await sb_request(
+            "DELETE",
+            f"/auth/v1/admin/users/{user_id}",
+            admin=True,
+        )
+    except Exception:
+        pass
+
+
+@app.get("/")
+async def root():
+    return {
+        "ok": True,
+        "service": APP_NAME,
+        "version": APP_VERSION,
+    }
+
+
+@app.get("/health")
+async def health():
+    return {"ok": True, "service": APP_NAME}
+
+
+@app.post("/api/auth/login")
+async def login(payload: LoginRequest):
+    username = payload.username.strip().lower()
+
+    if not re.fullmatch(r"[a-z0-9_.-]{3,64}", username):
+        raise HTTPException(status_code=400, detail="Invalid username")
+
+    profile = await get_profile_by_username(username)
+
+    if not profile:
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    if profile.get("status") != "active":
+        raise HTTPException(status_code=403, detail="Account suspended")
+
+    email = await get_auth_email(profile["id"])
+
+    if not email:
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    data, status = await sb_request(
+        "POST",
+        "/auth/v1/token?grant_type=password",
+        body={
+            "email": email,
+            "password": payload.password,
+        },
+    )
+
+    if status >= 400 or not isinstance(data, dict) or not data.get("access_token"):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    balance = await get_balance(profile["id"])
+
+    return {
+        "ok": True,
+        "access_token": data["access_token"],
+        "refresh_token": data.get("refresh_token"),
+        "token_type": data.get("token_type", "bearer"),
+        "expires_in": data.get("expires_in"),
+        "username": profile["username"],
+        "role": profile["role"],
+        "is_admin": profile["role"] == "admin",
+        "credits": balance,
+    }
+
+
+@app.get("/api/auth/me")
+async def me(authorization: str = Header(default=None)):
+    token, auth_user, profile = await authenticate_bearer(authorization)
+    balance = await get_balance(auth_user["id"])
+
+    return {
+        "ok": True,
+        "username": profile["username"],
+        "role": profile["role"],
+        "is_admin": profile["role"] == "admin",
+        "status": profile["status"],
+        "credits": balance,
+    }
+
+
+@app.post("/api/auth/logout")
+async def logout(authorization: str = Header(default=None)):
+    token, auth_user, profile = await authenticate_bearer(authorization)
+
+    await sb_request(
+        "POST",
+        "/auth/v1/logout",
+        token=token,
+    )
+
+    return {"ok": True}
+
+
+@app.post("/api/admin/users/create")
+async def admin_create_user(
+    payload: AdminCreateUserRequest,
+    authorization: str = Header(default=None),
+):
+    token, auth_user, admin_profile = await require_admin(authorization)
+
+    username = normalize_username(payload.username)
+
+    existing = await get_profile_by_username(username)
+    if existing:
+        raise HTTPException(status_code=409, detail="Username already exists")
+
+    # Correo técnico aleatorio: no se entrega ni se muestra al cliente.
+    internal_email = f"u{uuid.uuid4().hex}@users.ateobotstore.invalid"
+
+    created, status = await sb_request(
+        "POST",
+        "/auth/v1/admin/users",
+        admin=True,
+        body={
+            "email": internal_email,
+            "password": payload.password,
+            "email_confirm": True,
+            "user_metadata": {"username": username},
+        },
+    )
+
+    if status >= 400:
+        raise HTTPException(
+            status_code=409 if status < 500 else 502,
+            detail="Could not create account; verify username and password requirements"
+        )
+
+    if not isinstance(created, dict):
+        raise HTTPException(status_code=502, detail="Invalid account creation response")
+
+    created_user = created.get("user") if isinstance(created.get("user"), dict) else created
+    user_id = created_user.get("id") if isinstance(created_user, dict) else None
+
+    if not user_id:
+        raise HTTPException(status_code=502, detail="Created account has no user ID")
+
+    profile = await get_profile_by_id(user_id)
+
+    if not profile or profile.get("username") != username:
+        await delete_auth_user_safely(user_id)
+        raise HTTPException(
+            status_code=502,
+            detail="Account profile was not created correctly"
+        )
+
+    balance = 0
+
+    if payload.initial_credits > 0:
+        try:
+            balance = await admin_add_credits_rpc(
+                user_id,
+                payload.initial_credits,
+                "Asignación inicial",
+                auth_user["id"],
+            )
+        except HTTPException:
+            await delete_auth_user_safely(user_id)
+            raise
+
+    return {
+        "ok": True,
+        "user_id": user_id,
+        "username": username,
+        "role": "user",
+        "status": "active",
+        "credits": balance,
+    }
+
+
+@app.post("/api/admin/credits/add")
+async def admin_add_user_credits(
+    payload: AdminAddCreditsRequest,
+    authorization: str = Header(default=None),
+):
+    token, auth_user, admin_profile = await require_admin(authorization)
+
+    username = normalize_username(payload.username)
+    profile = await get_profile_by_username(username)
+
+    if not profile:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    balance = await admin_add_credits_rpc(
+        profile["id"],
+        payload.amount,
+        payload.reason.strip(),
+        auth_user["id"],
+    )
+
+    return {
+        "ok": True,
+        "username": profile["username"],
+        "added": payload.amount,
+        "credits": balance,
+    }
+
