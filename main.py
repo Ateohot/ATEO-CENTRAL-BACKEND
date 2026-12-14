@@ -45,6 +45,15 @@ class AdminAddCreditsRequest(BaseModel):
     reason: str = Field(min_length=2, max_length=200)
 
 
+class AdminUserPasswordRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=64)
+    password: str = Field(min_length=8, max_length=256)
+
+
+class AdminDeleteUserRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=64)
+
+
 class PasswordRecoveryRequest(BaseModel):
     email: str = Field(min_length=5, max_length=254)
 
@@ -272,13 +281,24 @@ async def admin_add_credits_rpc(user_id, amount, reason, actor_id):
 
 async def delete_auth_user_safely(user_id):
     try:
-        await sb_request(
+        data, status = await sb_request(
             "DELETE",
             f"/auth/v1/admin/users/{user_id}",
             admin=True,
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="Could not delete user from authentication service",
+        ) from exc
+
+    if status >= 400:
+        raise HTTPException(
+            status_code=502,
+            detail="Authentication service rejected user deletion",
+        )
+
+    return True
 
 
 @app.get("/")
@@ -386,6 +406,98 @@ async def logout(authorization: str = Header(default=None)):
     )
 
     return {"ok": True}
+
+
+@app.get("/api/admin/users")
+async def admin_list_users(authorization: str = Header(default=None)):
+    token, auth_user, admin_profile = await require_admin(authorization)
+
+    profiles, status = await sb_request(
+        "GET",
+        "/rest/v1/profiles",
+        admin=True,
+        params={
+            "select": "id,username,role,status",
+            "role": "eq.user",
+            "order": "username.asc",
+        },
+    )
+
+    if status >= 400 or not isinstance(profiles, list):
+        raise HTTPException(status_code=502, detail="Could not load users")
+
+    wallets, wallet_status = await sb_request(
+        "GET",
+        "/rest/v1/credit_wallets",
+        admin=True,
+        params={"select": "user_id,balance"},
+    )
+
+    if wallet_status >= 400 or not isinstance(wallets, list):
+        raise HTTPException(status_code=502, detail="Could not load user balances")
+
+    balances = {
+        str(w.get("user_id")): int(w.get("balance") or 0)
+        for w in wallets
+    }
+
+    users = [
+        {
+            "username": profile.get("username"),
+            "credits": balances.get(str(profile.get("id")), 0),
+            "status": profile.get("status"),
+            "role": profile.get("role"),
+            "guilds": [],
+        }
+        for profile in profiles
+        if profile.get("username")
+    ]
+
+    return {"ok": True, "users": users}
+
+
+@app.post("/api/admin/users/password")
+async def admin_update_user_password(
+    payload: AdminUserPasswordRequest,
+    authorization: str = Header(default=None),
+):
+    token, auth_user, admin_profile = await require_admin(authorization)
+
+    username = normalize_username(payload.username)
+    profile = await get_profile_by_username(username)
+
+    if not profile or profile.get("role") != "user":
+        raise HTTPException(status_code=404, detail="User not found")
+
+    result, status = await sb_request(
+        "PUT",
+        f"/auth/v1/admin/users/{profile['id']}",
+        admin=True,
+        body={"password": payload.password},
+    )
+
+    if status >= 400:
+        raise HTTPException(status_code=502, detail="Password update failed")
+
+    return {"ok": True, "username": username}
+
+
+@app.post("/api/admin/users/delete")
+async def admin_delete_user(
+    payload: AdminDeleteUserRequest,
+    authorization: str = Header(default=None),
+):
+    token, auth_user, admin_profile = await require_admin(authorization)
+
+    username = normalize_username(payload.username)
+    profile = await get_profile_by_username(username)
+
+    if not profile or profile.get("role") != "user":
+        raise HTTPException(status_code=404, detail="User not found")
+
+    await delete_auth_user_safely(profile["id"])
+
+    return {"ok": True, "username": username}
 
 
 @app.post("/api/admin/users/create")

@@ -6,3 +6,5 @@ __pycache__/
 .venv/
 venv/
 backups/
+probar_login.py
+*.bak_*
