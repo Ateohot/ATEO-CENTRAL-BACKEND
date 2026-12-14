@@ -74,8 +74,15 @@ async def sb_request(method, path, *, admin=False, token=None, params=None, body
                 params=params,
                 json=body,
             )
-    except httpx.RequestError:
-        raise HTTPException(status_code=502, detail="Supabase connection failed")
+    except httpx.RequestError as exc:
+        print(
+            f"SUPABASE_CONNECTION_ERROR: {type(exc).__name__}: {str(exc)[:300]}",
+            flush=True
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Supabase connection failed"
+        )
 
     if response.status_code >= 400:
         return None, response.status_code
