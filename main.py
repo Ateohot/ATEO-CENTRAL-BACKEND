@@ -1,9 +1,12 @@
 import os
 import re
 import uuid
+import socket
+from urllib.parse import urlparse
 import httpx
 
 from fastapi import FastAPI, HTTPException, Header
+from fastapi.responses import HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -40,6 +43,15 @@ class AdminAddCreditsRequest(BaseModel):
     username: str = Field(min_length=3, max_length=64)
     amount: int = Field(gt=0, le=1000000000)
     reason: str = Field(min_length=2, max_length=200)
+
+
+class PasswordRecoveryRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+
+
+class PasswordUpdateRequest(BaseModel):
+    access_token: str = Field(min_length=20, max_length=4096)
+    password: str = Field(min_length=8, max_length=256)
 
 
 def require_config():
@@ -278,6 +290,22 @@ async def root():
     }
 
 
+
+@app.get("/health/supabase-dns")
+async def supabase_dns_check():
+    host = urlparse(SUPABASE_URL).hostname if SUPABASE_URL else None
+
+    if not host:
+        return {"ok": False, "error": "SUPABASE_URL missing or invalid"}
+
+    try:
+        results = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        addresses = sorted({item[4][0] for item in results})
+        return {"ok": True, "host": host, "addresses": addresses}
+    except OSError as exc:
+        print(f"SUPABASE_DNS_DIAGNOSTIC_ERROR: {type(exc).__name__}: {str(exc)[:200]}", flush=True)
+        return {"ok": False, "host": host, "error": type(exc).__name__}
+
 @app.get("/health")
 async def health():
     return {"ok": True, "service": APP_NAME}
@@ -461,3 +489,146 @@ async def admin_add_user_credits(
         "credits": balance,
     }
 
+
+
+RESET_PASSWORD_URL = "https://ateo-central-backend.onrender.com/reset-password"
+
+RESET_PASSWORD_HTML = """
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ATEO BOT STORE - Recuperar contraseña</title>
+<style>
+body{margin:0;background:#10131b;color:#f4f5f7;font-family:Arial,sans-serif;display:grid;place-items:center;min-height:100vh;padding:18px;box-sizing:border-box}
+main{width:100%;max-width:390px;background:#1b202b;padding:26px;border-radius:16px;box-sizing:border-box}
+h2{margin-top:0}p{color:#b9c0cc;line-height:1.5}
+input,button{width:100%;box-sizing:border-box;padding:14px;margin-top:12px;border-radius:9px;font-size:15px}
+input{background:#10131b;border:1px solid #424958;color:white}
+button{background:#e4e8ef;color:#111722;border:0;font-weight:bold}
+#msg{font-size:14px;overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<main>
+<h2>ATEO BOT STORE</h2>
+<p id="description">Solicita un enlace para recuperar tu contraseña.</p>
+
+<form id="requestForm">
+<input id="email" type="email" placeholder="Correo electrónico" required>
+<button type="submit">Enviar recuperación</button>
+</form>
+
+<form id="updateForm" hidden>
+<input id="password" type="password" minlength="8" maxlength="256" placeholder="Nueva contraseña" required>
+<input id="confirm" type="password" minlength="8" maxlength="256" placeholder="Confirmar contraseña" required>
+<button type="submit">Guardar contraseña</button>
+</form>
+
+<p id="msg" role="status"></p>
+</main>
+<script>
+const requestForm=document.getElementById("requestForm");
+const updateForm=document.getElementById("updateForm");
+const description=document.getElementById("description");
+const msg=document.getElementById("msg");
+const params=new URLSearchParams(location.hash.substring(1));
+const token=params.get("access_token");
+const type=params.get("type");
+
+if(token && type==="recovery"){
+ requestForm.hidden=true;
+ updateForm.hidden=false;
+ description.textContent="Introduce tu nueva contraseña.";
+}else if(location.hash){
+ requestForm.hidden=true;
+ description.textContent="El enlace no es válido o ha vencido. Solicita uno nuevo.";
+}
+
+requestForm.addEventListener("submit",async e=>{
+ e.preventDefault();
+ msg.textContent="Enviando solicitud...";
+ try{
+  const r=await fetch("/api/auth/password/recovery",{
+   method:"POST",
+   headers:{"Content-Type":"application/json"},
+   body:JSON.stringify({email:document.getElementById("email").value})
+  });
+  const d=await r.json();
+  if(!r.ok) throw new Error(d.detail||"No se pudo procesar la solicitud.");
+  msg.textContent="Si el correo pertenece a una cuenta, recibirás un enlace de recuperación. Revisa también Spam.";
+ }catch(err){msg.textContent=err.message;}
+});
+
+updateForm.addEventListener("submit",async e=>{
+ e.preventDefault();
+ const password=document.getElementById("password").value;
+ const confirm=document.getElementById("confirm").value;
+ if(password!==confirm){msg.textContent="Las contraseñas no coinciden.";return;}
+ if(!token || type!=="recovery"){msg.textContent="Enlace de recuperación inválido.";return;}
+ msg.textContent="Actualizando contraseña...";
+ try{
+  const r=await fetch("/api/auth/password/update",{
+   method:"POST",
+   headers:{"Content-Type":"application/json"},
+   body:JSON.stringify({access_token:token,password})
+  });
+  const d=await r.json();
+  if(!r.ok) throw new Error(d.detail||"No se pudo actualizar la contraseña.");
+  history.replaceState(null,"",location.pathname);
+  updateForm.hidden=true;
+  description.textContent="Contraseña actualizada correctamente.";
+  msg.textContent="Ya puedes iniciar sesión con tu nueva contraseña.";
+ }catch(err){msg.textContent=err.message;}
+});
+</script>
+</body>
+</html>
+"""
+
+
+@app.get("/reset-password", response_class=HTMLResponse)
+async def reset_password_page():
+    return HTMLResponse(RESET_PASSWORD_HTML)
+
+
+@app.post("/api/auth/password/recovery")
+async def request_password_recovery(payload: PasswordRecoveryRequest):
+    email = payload.email.strip().lower()
+
+    data, status = await sb_request(
+        "POST",
+        "/auth/v1/recover",
+        params={"redirect_to": RESET_PASSWORD_URL},
+        body={"email": email},
+    )
+
+    if status >= 400:
+        raise HTTPException(
+            status_code=429 if status == 429 else 502,
+            detail="Could not send recovery request"
+        )
+
+    return {
+        "ok": True,
+        "message": "If the account exists, a recovery email will be sent."
+    }
+
+
+@app.post("/api/auth/password/update")
+async def update_recovered_password(payload: PasswordUpdateRequest):
+    data, status = await sb_request(
+        "PUT",
+        "/auth/v1/user",
+        token=payload.access_token,
+        body={"password": payload.password},
+    )
+
+    if status >= 400:
+        raise HTTPException(
+            status_code=400,
+            detail="Recovery link is invalid or expired"
+        )
+
+    return {"ok": True}
