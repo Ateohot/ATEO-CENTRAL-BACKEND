@@ -291,6 +291,7 @@ async def root():
 
 
 
+
 @app.get("/health/supabase-dns")
 async def supabase_dns_check():
     host = urlparse(SUPABASE_URL).hostname if SUPABASE_URL else None
@@ -305,6 +306,7 @@ async def supabase_dns_check():
     except OSError as exc:
         print(f"SUPABASE_DNS_DIAGNOSTIC_ERROR: {type(exc).__name__}: {str(exc)[:200]}", flush=True)
         return {"ok": False, "host": host, "error": type(exc).__name__}
+
 
 @app.get("/health")
 async def health():
