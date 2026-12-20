@@ -54,6 +54,17 @@ class AdminDeleteUserRequest(BaseModel):
     username: str = Field(min_length=3, max_length=64)
 
 
+class SquadReservationRequest(BaseModel):
+    client_request_id: uuid.UUID
+
+
+class SquadStatusRequest(BaseModel):
+    reservation_id: uuid.UUID
+    status: str = Field(pattern="^(creating|ready|failed|activated)$")
+    bots_created: int = Field(ge=0, le=4)
+    engine_error: str | None = Field(default=None, max_length=1000)
+
+
 class PasswordRecoveryRequest(BaseModel):
     email: str = Field(min_length=5, max_length=254)
 
@@ -241,6 +252,15 @@ async def require_admin(authorization):
 
     if profile.get("role") != "admin":
         raise HTTPException(status_code=403, detail="Administrator access required")
+
+    return token, auth_user, profile
+
+
+async def require_user(authorization):
+    token, auth_user, profile = await authenticate_bearer(authorization)
+
+    if profile.get("role") != "user":
+        raise HTTPException(status_code=403, detail="User access required")
 
     return token, auth_user, profile
 
@@ -603,6 +623,113 @@ async def admin_add_user_credits(
         "credits": balance,
     }
 
+
+
+async def rpc_call(name, body):
+    data, status = await sb_request(
+        "POST",
+        f"/rest/v1/rpc/{name}",
+        admin=True,
+        body=body,
+    )
+
+    if status >= 400:
+        raise HTTPException(
+            status_code=409 if status < 500 else 502,
+            detail=f"Central operation failed: {name}",
+        )
+
+    return data
+
+
+@app.post("/api/user/squads/reserve")
+async def user_reserve_squad(
+    payload: SquadReservationRequest,
+    authorization: str = Header(default=None),
+):
+    token, auth_user, profile = await require_user(authorization)
+
+    reservation_id = await rpc_call(
+        "create_squad_reservation",
+        {
+            "p_user_id": auth_user["id"],
+            "p_client_request_id": str(payload.client_request_id),
+        },
+    )
+
+    if not reservation_id:
+        raise HTTPException(status_code=502, detail="Reservation RPC returned no ID")
+
+    rows, status = await sb_request(
+        "GET",
+        "/rest/v1/squad_reservations",
+        admin=True,
+        params={
+            "id": f"eq.{reservation_id}",
+            "user_id": f"eq.{auth_user['id']}",
+            "select": "id,user_id,credits_charged,status,bots_created,engine_error,created_at,updated_at",
+            "limit": "1",
+        },
+    )
+
+    if status >= 400 or not isinstance(rows, list) or not rows:
+        raise HTTPException(status_code=502, detail="Reservation could not be read back")
+
+    return {
+        "ok": True,
+        "reservation": rows[0],
+        "credits": await get_balance(auth_user["id"]),
+    }
+
+
+@app.post("/api/user/squads/status")
+async def user_update_squad_status(
+    payload: SquadStatusRequest,
+    authorization: str = Header(default=None),
+):
+    token, auth_user, profile = await require_user(authorization)
+
+    result = await rpc_call(
+        "update_squad_reservation_status",
+        {
+            "p_user_id": auth_user["id"],
+            "p_reservation_id": str(payload.reservation_id),
+            "p_new_status": payload.status,
+            "p_bots_created": payload.bots_created,
+            "p_engine_error": payload.engine_error,
+        },
+    )
+
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        raise HTTPException(status_code=502, detail="Invalid reservation status response")
+
+    return {
+        "ok": True,
+        "reservation": result,
+        "credits": await get_balance(auth_user["id"]),
+    }
+
+
+@app.get("/api/user/squads")
+async def user_list_squads(authorization: str = Header(default=None)):
+    token, auth_user, profile = await require_user(authorization)
+
+    rows, status = await sb_request(
+        "GET",
+        "/rest/v1/squad_reservations",
+        admin=True,
+        params={
+            "user_id": f"eq.{auth_user['id']}",
+            "select": "id,credits_charged,status,bots_created,engine_error,created_at,updated_at",
+            "order": "created_at.desc",
+            "limit": "100",
+        },
+    )
+
+    if status >= 400 or not isinstance(rows, list):
+        raise HTTPException(status_code=502, detail="Could not load squad reservations")
+
+    return {"ok": True, "squads": rows}
 
 
 RESET_PASSWORD_URL = "https://ateo-central-backend.onrender.com/reset-password"
