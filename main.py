@@ -873,3 +873,39 @@ async def update_recovered_password(payload: PasswordUpdateRequest):
         )
 
     return {"ok": True}
+
+
+class PublicRegisterRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=64)
+    email: str = Field(min_length=5, max_length=254)
+    password: str = Field(min_length=8, max_length=256)
+
+
+@app.post("/api/auth/register", status_code=202)
+async def public_register(payload: PublicRegisterRequest):
+    """Public signup via Supabase Auth. Email verification and Auth rate limits apply.
+    New profiles and zero-credit wallets are created by the existing DB trigger.
+    """
+    username = normalize_username(payload.username)
+    email = payload.email.strip().lower()
+    if not re.fullmatch(r"[^\\s@]+@[^\\s@]+\\.[^\\s@]+", email):
+        raise HTTPException(status_code=400, detail="Invalid email address")
+    if await get_profile_by_username(username):
+        raise HTTPException(status_code=409, detail="Username already exists")
+    data, status = await sb_request(
+        "POST", "/auth/v1/signup",
+        body={
+            "email": email,
+            "password": payload.password,
+            "data": {"username": username},
+        },
+    )
+    if status >= 400:
+        raise HTTPException(
+            status_code=429 if status == 429 else 400,
+            detail="Registration unavailable or rejected. Check email and password.",
+        )
+    return {
+        "ok": True,
+        "message": "Registration received. Verify your email if requested, then sign in.",
+    }
