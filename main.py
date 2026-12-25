@@ -359,6 +359,11 @@ async def health():
     return {"ok": True, "service": APP_NAME}
 
 
+@app.get("/api/device/status")
+async def device_binding_status():
+    return {"ok": True, "enabled": DEVICE_BINDING_ENABLED, "protocol": "ATEO-DEVICE-V1"}
+
+
 @app.get("/api/device/challenge")
 async def device_challenge():
     if not DEVICE_BINDING_ENABLED:
