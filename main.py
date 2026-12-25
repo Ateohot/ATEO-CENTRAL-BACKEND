@@ -902,6 +902,10 @@ async def request_password_recovery(payload: PasswordRecoveryRequest):
 
 @app.post("/api/auth/password/update")
 async def update_recovered_password(payload: PasswordUpdateRequest):
+    if DEVICE_BINDING_ENABLED:
+        # The public recovery page has no access to an Android Keystore proof.
+        # Fail closed rather than permit password changes from an unbound phone.
+        raise HTTPException(status_code=403, detail="Device-bound accounts require an authorized administrator for password recovery")
     data, status = await sb_request(
         "PUT",
         "/auth/v1/user",
