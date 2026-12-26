@@ -5,17 +5,20 @@ import socket
 from urllib.parse import urlparse
 import httpx
 
-from fastapi import FastAPI, HTTPException, Header
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, HTTPException, Header, Request
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+from device_binding import make_challenge, verify_challenge, claim_binding, verify_binding
 
 APP_NAME = "ATEO BOT STORE CENTRAL API"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1-device-candidate"
 
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
 SUPABASE_ANON_KEY = os.getenv("SUPABASE_ANON_KEY", "").strip()
 SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+# OFF by default. Activate only after compatible Android clients and staging tests.
+DEVICE_BINDING_ENABLED = os.getenv("ATEO_DEVICE_BINDING_ENABLED", "false").lower() == "true"
 
 app = FastAPI(title=APP_NAME, version=APP_VERSION, redoc_url=None)
 
@@ -31,6 +34,9 @@ app.add_middleware(
 class LoginRequest(BaseModel):
     username: str = Field(min_length=3, max_length=64)
     password: str = Field(min_length=1, max_length=256)
+    device_public_key: str | None = None
+    device_challenge_id: str | None = None
+    device_signature: str | None = None
 
 
 class AdminCreateUserRequest(BaseModel):
@@ -353,6 +359,41 @@ async def health():
     return {"ok": True, "service": APP_NAME}
 
 
+@app.get("/api/device/status")
+async def device_binding_status():
+    return {"ok": True, "enabled": DEVICE_BINDING_ENABLED, "protocol": "ATEO-DEVICE-V1"}
+
+
+@app.get("/api/device/challenge")
+async def device_challenge():
+    if not DEVICE_BINDING_ENABLED:
+        raise HTTPException(status_code=503,detail="Device binding not enabled")
+    return await make_challenge(sb_request)
+
+
+@app.middleware("http")
+async def device_proof_middleware(request: Request, call_next):
+    if DEVICE_BINDING_ENABLED and (
+        request.url.path.startswith("/api/user/") or
+        request.url.path in ("/api/auth/me","/api/auth/logout")
+    ):
+        try:
+            _, actor, profile = await authenticate_bearer(request.headers.get("authorization"))
+            if profile.get("role") == "user":
+                key=request.headers.get("x-ateo-device-key")
+                challenge=request.headers.get("x-ateo-device-challenge")
+                signature=request.headers.get("x-ateo-device-signature")
+                if not all((key,challenge,signature)):
+                    raise HTTPException(403,detail="Device proof required")
+                await verify_binding(sb_request,actor["id"],key)
+                await verify_challenge(sb_request,challenge,key,signature)
+        except HTTPException as exc:
+            return JSONResponse(status_code=exc.status_code,content={"ok":False,"detail":exc.detail})
+        except Exception:
+            return JSONResponse(status_code=503,content={"ok":False,"detail":"Device verification unavailable"})
+    return await call_next(request)
+
+
 @app.post("/api/auth/login")
 async def login(payload: LoginRequest):
     username = payload.username.strip().lower()
@@ -384,6 +425,13 @@ async def login(payload: LoginRequest):
 
     if status >= 400 or not isinstance(data, dict) or not data.get("access_token"):
         raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    if DEVICE_BINDING_ENABLED and profile.get("role") == "user":
+        if not all((payload.device_public_key,payload.device_challenge_id,payload.device_signature)):
+            raise HTTPException(status_code=403,detail="Device proof required")
+        await verify_challenge(sb_request,payload.device_challenge_id,
+                               payload.device_public_key,payload.device_signature)
+        await claim_binding(sb_request,profile["id"],payload.device_public_key)
 
     balance = await get_balance(profile["id"])
 
@@ -859,6 +907,10 @@ async def request_password_recovery(payload: PasswordRecoveryRequest):
 
 @app.post("/api/auth/password/update")
 async def update_recovered_password(payload: PasswordUpdateRequest):
+    if DEVICE_BINDING_ENABLED:
+        # The public recovery page has no access to an Android Keystore proof.
+        # Fail closed rather than permit password changes from an unbound phone.
+        raise HTTPException(status_code=403, detail="Device-bound accounts require an authorized administrator for password recovery")
     data, status = await sb_request(
         "PUT",
         "/auth/v1/user",
